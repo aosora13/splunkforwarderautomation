@@ -1,0 +1,123 @@
+# Splunk UF rollout via Azure Compute Gallery VM Applications (Azure VMs: Windows + Linux).
+# Run manually with the new UF version. Rings: pilot (tag splunkuf=pilot) -> all (splunkuf=enabled).
+#
+# Prereqs:
+#  - Self-hosted agent pool with pwsh 7, az CLI, tar, and read access to the installer share.
+#  - ARM service connection scoped to Azure US Government.
+#  - Environment 'splunkuf-prod' with an approval check (gates the 'all' ring).
+
+trigger: none
+pr: none
+
+parameters:
+  - name: ufVersion
+    displayName: UF version (e.g. 9.3.1)
+    type: string
+  - name: windowsMsi
+    displayName: Windows MSI path (blank to skip)
+    type: string
+    default: ''
+  - name: linuxRpm
+    displayName: Linux RPM path (blank to skip)
+    type: string
+    default: ''
+  - name: linuxDeb
+    displayName: Linux DEB path (blank to skip)
+    type: string
+    default: ''
+  - name: skipPublish
+    displayName: Version already published (re-run assignment only)
+    type: boolean
+    default: false
+
+variables:
+  serviceConnection: 'sc-azgov-shared-tools'
+  galleryRg: 'rg-shared-tools'
+  galleryName: 'gal_shared_tools'
+  storageAccount: 'stsharedtools'
+  container: 'vmapps'
+  deploymentServer: 'ds.contoso.gov:8089'
+  targetRegions: 'usgovvirginia'
+
+pool:
+  name: 'SelfHosted-Linux-or-Windows'
+
+stages:
+  - stage: Publish
+    condition: eq('${{ parameters.skipPublish }}', false)
+    jobs:
+      - job: Publish
+        timeoutInMinutes: 90
+        steps:
+          - task: AzureCLI@2
+            displayName: Build bundles and publish gallery versions
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: pscore
+              scriptLocation: inlineScript
+              inlineScript: |
+                $p = @{
+                  Version              = '${{ parameters.ufVersion }}'
+                  GalleryResourceGroup = '$(galleryRg)'
+                  GalleryName          = '$(galleryName)'
+                  StorageAccount       = '$(storageAccount)'
+                  Container            = '$(container)'
+                  DeploymentServer     = '$(deploymentServer)'
+                  TargetRegions        = '$(targetRegions)'.Split(',')
+                }
+                if ('${{ parameters.windowsMsi }}') { $p.WindowsMsi = '${{ parameters.windowsMsi }}' }
+                if ('${{ parameters.linuxRpm }}')   { $p.LinuxRpm   = '${{ parameters.linuxRpm }}' }
+                if ('${{ parameters.linuxDeb }}')   { $p.LinuxDeb   = '${{ parameters.linuxDeb }}' }
+                ./scripts/Publish-SplunkUF.ps1 @p
+
+  - stage: Pilot
+    dependsOn: Publish
+    condition: in(dependencies.Publish.result, 'Succeeded', 'Skipped')
+    jobs:
+      - job: Pilot
+        steps:
+          - task: AzureCLI@2
+            displayName: Assign to pilot ring
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: pscore
+              scriptLocation: inlineScript
+              inlineScript: |
+                ./scripts/Set-SplunkUFVersion.ps1 -Version '${{ parameters.ufVersion }}' `
+                  -GalleryResourceGroup '$(galleryRg)' -GalleryName '$(galleryName)' -TagValue pilot
+          - task: AzureCLI@2
+            displayName: Verify pilot
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: pscore
+              scriptLocation: inlineScript
+              inlineScript: |
+                ./scripts/Get-SplunkUFStatus.ps1 -Version '${{ parameters.ufVersion }}' -TagValue pilot -WaitMinutes 30
+
+  - stage: All
+    dependsOn: Pilot
+    jobs:
+      - deployment: All
+        environment: splunkuf-prod   # approval check lives here
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - task: AzureCLI@2
+                  displayName: Assign to all tagged VMs
+                  inputs:
+                    azureSubscription: $(serviceConnection)
+                    scriptType: pscore
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      ./scripts/Set-SplunkUFVersion.ps1 -Version '${{ parameters.ufVersion }}' `
+                        -GalleryResourceGroup '$(galleryRg)' -GalleryName '$(galleryName)' -TagValue enabled
+                - task: AzureCLI@2
+                  displayName: Verify fleet
+                  inputs:
+                    azureSubscription: $(serviceConnection)
+                    scriptType: pscore
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      ./scripts/Get-SplunkUFStatus.ps1 -Version '${{ parameters.ufVersion }}' -TagValue enabled -WaitMinutes 45
